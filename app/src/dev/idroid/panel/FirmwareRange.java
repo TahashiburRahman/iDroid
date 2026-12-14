@@ -12,6 +12,11 @@ final class FirmwareRange {
     private static final Pattern RANGE = Pattern.compile("bytes +([0-9]+)-([0-9]+)/([0-9]+|\\*)",
             Pattern.CASE_INSENSITIVE);
 
+    /** A nonempty range wholly within an archive, without adding untrusted offsets. */
+    static boolean inside(long archiveSize, long from, long count) {
+        return from >= 0 && count > 0 && from <= archiveSize && count <= archiveSize - from;
+    }
+
     // A different archive is a permanent error. A missing or misplaced range can be retried.
     static boolean sameArchive(String header, long size, long from, long to) throws IOException {
         Matcher range = RANGE.matcher(header == null ? "" : header.trim());

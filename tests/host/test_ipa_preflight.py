@@ -33,13 +33,16 @@ def fat(*slices):
 
 
 class Preflight(unittest.TestCase):
-    def check(self, executable, code, fmt=plistlib.FMT_BINARY, name="Demo", paths=("Demo",), prefix=""):
+    def check(self, executable, code, fmt=plistlib.FMT_BINARY, name="Demo", paths=("Demo",), prefix="",
+              metadata=None, expected_summary="preflight: dev.demo 2 [arm64] minos=15 cryptid=0"):
         with tempfile.TemporaryDirectory() as tmp:
             adb = Path(tmp) / "adb"
             adb.write_text('#!/bin/sh\necho called >&2\nexit 77\n')
             adb.chmod(0o755)
             ipa = Path(tmp) / "Test App.ipa"
             info = dict(CFBundleIdentifier="dev.demo", CFBundleVersion="2", MinimumOSVersion="15")
+            if metadata is not None:
+                info.update(metadata)
             if name:
                 info["CFBundleExecutable"] = name
             with zipfile.ZipFile(ipa, "w", zipfile.ZIP_DEFLATED) as z:
@@ -53,7 +56,7 @@ class Preflight(unittest.TestCase):
             self.assertEqual(result.returncode, code, result.stderr)
             self.assertNotIn("Traceback", result.stderr)
             if code == 77:
-                self.assertIn("preflight: dev.demo 2 [arm64] minos=15 cryptid=0", result.stderr)
+                self.assertIn(expected_summary, result.stderr.splitlines())
                 self.assertIn("called", result.stderr)
             else:
                 self.assertNotIn("called", result.stderr)
@@ -61,6 +64,20 @@ class Preflight(unittest.TestCase):
     def test_valid(self):
         self.check(thin(), 77)
         self.check(fat((ARM, bytes(28)), (ARM64, thin())), 77, plistlib.FMT_XML)
+
+    def test_diagnostic_retains_normal_version_and_limits_long_labels(self):
+        long_label = "Preview " * 40
+        self.check(
+            thin(), 77,
+            metadata={"CFBundleShortVersionString": long_label, "MinimumOSVersion": 15},
+            expected_summary=f"preflight: dev.demo {long_label[:256]}... [arm64] minos=15 cryptid=0",
+        )
+
+    def test_diagnostic_handles_nonscalar_optional_metadata(self):
+        self.check(
+            thin(), 77, metadata={"CFBundleShortVersionString": ["preview", "2"]},
+            expected_summary="preflight: dev.demo ? [arm64] minos=15 cryptid=0",
+        )
 
     def test_encrypted(self):
         self.check(thin(1), 2)

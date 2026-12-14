@@ -5,7 +5,6 @@ package dev.idroid.panel;
 import android.content.Context;
 import android.util.Log;
 
-import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.io.File;
 import java.io.FileInputStream;
@@ -112,31 +111,16 @@ final class FirmwareDownload {
         File part = part(c, member), list = chunks(c, member);
         long[] got = new long[(int) ((size + CHUNK - 1) / CHUNK)];
         if (!part.exists()) return got;
+        long have = part.length();
+        if (have > size) return got;  // not this member's
         if (!list.exists()) {
-            long have = part.length();
-            if (have > size) return got;  // not this member's
             for (int i = 0; i < got.length; i++) got[i] = Math.max(0, Math.min(chunkSize(size, i), have - i * CHUNK));
             return got;
         }
-        String text;
         try {
-            text = new String(readAll(list), StandardCharsets.US_ASCII);
+            FirmwareChunkLog.load(list, have, size, CHUNK, got);
         } catch (IOException e) {
             Log.w(TAG, "cannot read " + list, e);
-            return got;
-        }
-        // Only lines ended by a newline: one cut short when the app was ended ("1" of "12",
-        // "12+3" of "12+33554432") says more than is there. What it was about is fetched again.
-        for (String line : text.substring(0, text.lastIndexOf('\n') + 1).split("\n")) {
-            try {
-                int plus = line.indexOf('+');
-                int i = Integer.parseInt(plus < 0 ? line : line.substring(0, plus));
-                if (i < 0 || i >= got.length) continue;
-                long n = plus < 0 ? chunkSize(size, i) : Long.parseLong(line.substring(plus + 1));
-                if (n >= 0 && n <= chunkSize(size, i)) got[i] = Math.max(got[i], n);
-            } catch (NumberFormatException e) {
-                // not a line of this format: ignored
-            }
         }
         return got;
     }
@@ -310,13 +294,16 @@ final class FirmwareDownload {
             int loc = eocd - 20;
             if (loc < 0 || b.getInt(loc) != 0x07064b50) throw new Failed("no ZIP64 end record", false);
             long z = b.getLong(loc + 8);
+            if (z < 0) throw new Failed("invalid ZIP64 end record offset", false);
             byte[] rec = get(z, 56);
             ByteBuffer r = ByteBuffer.wrap(rec).order(ByteOrder.LITTLE_ENDIAN);
             if (r.getInt(0) != 0x06064b50) throw new Failed("bad ZIP64 end record", false);
             cdSize = r.getLong(40);
             cdOffset = r.getLong(48);
         }
-        if (cdSize > (16 << 20)) throw new Failed("central directory of " + cdSize + " bytes", false);
+        if (cdSize <= 0 || cdSize > (16 << 20))
+            throw new Failed("invalid central directory size: " + cdSize, false);
+        if (cdOffset < 0) throw new Failed("negative central directory offset", false);
         ByteBuffer cd = ByteBuffer.wrap(get(cdOffset, (int) cdSize)).order(ByteOrder.LITTLE_ENDIAN);
         List<Member> plan = new ArrayList<>();
         for (int p = 0; p + 46 <= cd.limit() && cd.getInt(p) == 0x02014b50; ) {
@@ -328,25 +315,38 @@ final class FirmwareDownload {
             int nameLen = cd.getShort(p + 28) & 0xffff, extraLen = cd.getShort(p + 30) & 0xffff,
                     commentLen = cd.getShort(p + 32) & 0xffff;
             m.header = cd.getInt(p + 42) & 0xffffffffL;
-            m.name = new String(cd.array(), p + 46, nameLen, StandardCharsets.UTF_8);
-            // The ZIP64 extra field holds, in this order, those of the three that did not fit.
-            for (int e = p + 46 + nameLen; e + 4 <= p + 46 + nameLen + extraLen; ) {
+            int nameAt = p + 46;
+            int extraAt = nameAt + nameLen, extraEnd = extraAt + extraLen, next = extraEnd + commentLen;
+            if (next > cd.limit()) throw new Failed("truncated central-directory entry", false);
+            m.name = new String(cd.array(), nameAt, nameLen, StandardCharsets.UTF_8);
+            // ZIP64 supplies only fields whose 32-bit value did not fit, in this order.
+            boolean zipSize = m.size == 0xffffffffL, zipCompressed = m.compressedSize == 0xffffffffL,
+                    zipHeader = m.header == 0xffffffffL;
+            int zip64Width = 8 * ((zipSize ? 1 : 0) + (zipCompressed ? 1 : 0) + (zipHeader ? 1 : 0));
+            boolean zip64Found = false;
+            for (int e = extraAt; e + 4 <= extraEnd; ) {
                 int id = cd.getShort(e) & 0xffff, len = cd.getShort(e + 2) & 0xffff;
-                if (id == 1) {
+                if (len > extraEnd - e - 4) throw new Failed("truncated ZIP extra field", false);
+                if (id == 1 && zip64Width != 0) {
+                    if (zip64Found || len < zip64Width) throw new Failed("invalid ZIP64 extra field", false);
+                    zip64Found = true;
                     int f = e + 4;
-                    if (m.size == 0xffffffffL) { m.size = cd.getLong(f); f += 8; }
-                    if (m.compressedSize == 0xffffffffL) { m.compressedSize = cd.getLong(f); f += 8; }
-                    if (m.header == 0xffffffffL) m.header = cd.getLong(f);
+                    if (zipSize) { m.size = cd.getLong(f); f += 8; }
+                    if (zipCompressed) { m.compressedSize = cd.getLong(f); f += 8; }
+                    if (zipHeader) m.header = cd.getLong(f);
                 }
                 e += 4 + len;
             }
             for (int i = 0; i < device.members.length; i++)
                 if (device.members[i].equals(m.name)) {
-                    if (m.compressedSize != device.sizes[i] || (m.method != 0 && m.method != 8))
+                    if ((zip64Width != 0 && !zip64Found) || m.size < 0 || m.header < 0
+                            || m.compressedSize != device.sizes[i] || (m.method != 0 && m.method != 8))
                         throw new Failed(m.name + " is not as expected", false);
+                    for (Member prior : plan)
+                        if (prior.name.equals(m.name)) throw new Failed("duplicate ZIP member " + m.name, false);
                     plan.add(m);
                 }
-            p += 46 + nameLen + extraLen + commentLen;
+            p = next;
         }
         if (plan.size() != device.members.length) throw new Failed("the archive lacks members iDroid needs", false);
         // The smallest first: what goes wrong with the archive shows in seconds, not after gigabytes.
@@ -355,6 +355,8 @@ final class FirmwareDownload {
             ByteBuffer h = ByteBuffer.wrap(get(m.header, 30)).order(ByteOrder.LITTLE_ENDIAN);
             if (h.getInt(0) != 0x04034b50) throw new Failed("bad local header of " + m.name, false);
             m.data = m.header + 30 + (h.getShort(26) & 0xffff) + (h.getShort(28) & 0xffff);
+            if (!FirmwareRange.inside(device.ipswSize, m.data, m.compressedSize))
+                throw new Failed("member data outside firmware archive: " + m.name, false);
         }
         return plan;
     }
@@ -379,11 +381,11 @@ final class FirmwareDownload {
             List<Integer> todo = new ArrayList<>();
             for (int i = 0; i < got.length; i++) if (got[i] < chunkSize(size, i)) todo.add(i);
             status.phase = Phase.DOWNLOADING;
-            if (!list.exists()) {
-                // A .part an earlier build wrote from its start, or none: the list says what of
-                // it is there before the .part is made whole size (which ends what an earlier
-                // build's .part says by its length). Written aside and renamed, so a list is
-                // there whole or not at all.
+            if (!list.exists() || part.length() != size) {
+                // Snapshot recovered progress before preallocating the part. In particular,
+                // discard any stale records for bytes beyond the old end of the file. If another
+                // interruption occurs after preallocation, those records must not count zeros
+                // in the resulting file as downloaded bytes. Replace the snapshot atomically.
                 StringBuilder b = new StringBuilder();
                 for (int i = 0; i < got.length; i++)
                     if (got[i] == chunkSize(size, i)) b.append(i).append('\n');
@@ -603,24 +605,14 @@ final class FirmwareDownload {
         return crc.getValue();
     }
 
-    private static byte[] readAll(File f) throws IOException {
-        try (InputStream in = new FileInputStream(f)) {
-            return readAll(in);
-        }
-    }
-
-    private static byte[] readAll(InputStream in) throws IOException {
-        ByteArrayOutputStream all = new ByteArrayOutputStream();
-        byte[] buf = new byte[65536];
-        for (int n; (n = in.read(buf)) > 0; ) all.write(buf, 0, n);
-        return all.toByteArray();
-    }
-
     // ---- HTTP ----
 
     /** Bytes `from`.. of the archive (from < 0: its last `count`). */
     private byte[] get(long from, int count) throws IOException {
-        HttpURLConnection c = from < 0 ? open(-count, -1) : open(from, from + count - 1);
+        long start = from == -1 ? device.ipswSize - count : from;
+        if (!FirmwareRange.inside(device.ipswSize, start, count))
+            throw new Failed("metadata outside firmware archive", false);
+        HttpURLConnection c = from == -1 ? open(-count, -1) : open(from, from + count - 1);
         try (InputStream in = c.getInputStream()) {
             return FirmwareRange.metadata(in, count);
         } finally {

@@ -28,6 +28,10 @@ public final class FirmwareRangeTest {
         retry("bytes 50-79/unknown");
         retry("bytes 50-79/99999999999999999999");
 
+        // The first and last fixed-size ZIP metadata reads may sit exactly at the boundary.
+        if (!FirmwareRange.inside(SIZE, 0, 30) || !FirmwareRange.inside(SIZE, SIZE - 30, 30)
+                || FirmwareRange.inside(SIZE, SIZE, 0))
+            throw new AssertionError("metadata extent");
         byte[] header = new byte[30];
         header[29] = 7;
         if (!Arrays.equals(header, FirmwareRange.metadata(new ByteArrayInputStream(header), 30)))

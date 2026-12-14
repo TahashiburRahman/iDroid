@@ -19,8 +19,18 @@ LC_ENCRYPTION_INFO = 0x21
 LC_ENCRYPTION_INFO_64 = 0x2C
 
 
+def diagnostic_text(value, limit=256):
+    """Keep archive-supplied diagnostics bounded and on one printable line."""
+    if not isinstance(value, (str, int, float)):
+        return "?"
+    value = str(value)
+    return "".join(c if c.isprintable() else ascii(c)[1:-1] for c in value[:limit]) + (
+        "..." if len(value) > limit else ""
+    )
+
+
 def fail(message, code=1):
-    print("error: " + message, file=sys.stderr)
+    print("error: " + diagnostic_text(message, 1024), file=sys.stderr)
     sys.exit(code)
 
 
@@ -146,7 +156,11 @@ def preflight(archive):
         fail("missing CFBundleIdentifier in Info.plist")
     version = info.get("CFBundleShortVersionString", info.get("CFBundleVersion", "?"))
     minimum = info.get("MinimumOSVersion", "?")
-    print(f"preflight: {bundle} {version} [arm64] minos={minimum} cryptid=0", file=sys.stderr)
+    print(
+        f"preflight: {diagnostic_text(bundle)} {diagnostic_text(version)} "
+        f"[arm64] minos={diagnostic_text(minimum)} cryptid=0",
+        file=sys.stderr,
+    )
 
 
 if __name__ == "__main__":
